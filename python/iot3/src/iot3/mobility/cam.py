@@ -61,7 +61,7 @@ class CooperativeAwarenessMessage(etsi.Message):
                 ),
                 "version": "2.4.0",
                 "message": {
-                    "protocol_version": 1,
+                    "protocol_version": 2,
                     "station_id": self.station_id(uuid),
                     "generation_delta_time": (
                         etsi.ETSI.generation_delta_time(gnss_report.timestamp)
