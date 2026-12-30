@@ -12,8 +12,6 @@ import com.orange.iot3mobility.messages.EtsiConverter;
 
 import org.apache.commons.net.ntp.NTPUDPClient;
 import org.apache.commons.net.ntp.TimeInfo;
-import org.json.JSONArray;
-import org.json.JSONException;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -21,7 +19,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -54,9 +51,8 @@ public final class TrueTime {
                 return ntpThread;
             });
 
-    // Shared state (thread-safe)
-    private static final List<String> ntpServers =
-            new CopyOnWriteArrayList<>(Collections.singletonList(DEFAULT_NTP_SERVER));
+    // Immutable snapshot, replaced atomically
+    private static volatile List<String> ntpServers = Collections.singletonList(DEFAULT_NTP_SERVER);
     private static final AtomicInteger currentServerIndex = new AtomicInteger(0);
     private static final AtomicLong offsetMs = new AtomicLong(0);       // server time - local time
     private static final AtomicLong lastSyncNanos = new AtomicLong(0);  // monotonic timestamp of last successful sync
@@ -126,43 +122,27 @@ public final class TrueTime {
     /**
      * Replaces the server list with a single NTP server.
      */
-    public static void setTimeServerAddress(String address) {
-        if (isNullOrBlank(address)) return;
-        ntpServers.clear();
-        ntpServers.add(address.trim());
+    public static void setTimeServer(String server) {
+        if (isNullOrBlank(server)) return;
+        ntpServers = Collections.singletonList(server.trim());
         currentServerIndex.set(0);
-    }
-
-    /**
-     * @deprecated Use {@link #setTimeServerAddress(String)} instead.
-     */
-    @Deprecated
-    public static void setDefaultTimeServerAddress(String address) {
-        setTimeServerAddress(address);
     }
 
     /**
      * Sets the list of NTP servers. The first one is used by default;
      * the next ones are used as fallback if a server fails.
      */
-    public static void setNtpServers(JSONArray servers) {
-        if (servers == null) return;
-        List<String> parsed = new ArrayList<>();
-        try {
-            for (int i = 0; i < servers.length(); i++) {
-                String s = servers.getString(i);
-                if (!isNullOrBlank(s)) parsed.add(s.trim());
-            }
-        } catch (JSONException e) {
-            LOGGER.log(Level.WARNING, "Error parsing NTP servers list", e);
-            return;
+    public static void setTimeServers(List<String> servers) {
+        if (servers == null || servers.isEmpty()) return;
+
+        List<String> cleaned = new ArrayList<>();
+        for (String server : servers) {
+            if (!isNullOrBlank(server)) cleaned.add(server.trim());
         }
-        // Keep the current configuration if the new list is empty
-        if (!parsed.isEmpty()) {
-            ntpServers.clear();
-            ntpServers.addAll(parsed);
-            currentServerIndex.set(0);
-        }
+        if (cleaned.isEmpty()) return;
+
+        ntpServers = Collections.unmodifiableList(cleaned);
+        currentServerIndex.set(0);
     }
 
     // ------------------------------------------------------------------ Internal
@@ -181,25 +161,20 @@ public final class TrueTime {
     }
 
     private static void sync() {
-        int size = ntpServers.size();
+        List<String> servers = ntpServers; // snapshot: never modified afterwards
+        int size = servers.size();
+        if (size == 0) return;
+
+        int start = currentServerIndex.get();
         for (int attempt = 0; attempt < size; attempt++) {
-            // Re-read the size each time is not needed: the list may change, so guard the index
-            int idx = currentServerIndex.get() % size;
-            String server;
+            int idx = (start + attempt) % size;
+            String server = servers.get(idx);
             try {
-                server = ntpServers.get(idx);
-            } catch (IndexOutOfBoundsException e) {
-                // The list was replaced concurrently: abort, next cycle will retry
-                return;
-            }
-            try {
-                long offset = queryOffset(server);
-                updateOffset(offset);
+                updateOffset(queryOffset(server));
+                currentServerIndex.set(idx); // remember the working server
                 return;
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "NTP error with server " + server, e);
-                // Failover: move to the next server in the list
-                currentServerIndex.set((idx + 1) % size);
             }
         }
     }
